@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# M9-MAC-INTEL1015-01 - rebuild the VSDJ Pro 2.7 Intel dependency tree for macOS 10.15.
+#
+# WHAT THIS DOES
+#   Clone the Mixxx 2.7-rel vcpkg baseline (same dependency set as the current
+#   CI's ee6dc7fe prebuilt package), then rebuild it FROM SOURCE on the Intel
+#   macOS runner with:
+#     * Qt pinned to 6.4.x  (last Qt 6 series allowed to target 10.15)
+#     * a custom x64-osx-min1015-release triplet (VCPKG_OSX_DEPLOYMENT_TARGET=10.15)
+#   All non-Qt ports stay on the 2.7-rel baseline. Product version stays 2.7.0.
+#
+# WHAT THIS DOES NOT DO
+#   * No Mixxx 2.5-rel min1015 prebuilt bundle is downloaded or used.
+#   * No arm64 change: arm64 still uses the official min1100 prebuilt package.
+#   * No source editing, no signing, no notarization, no upload, no release.
+#
+# HONESTY NOTE
+#   This is a configuration-level implementation. It CANNOT be validated on the
+#   Windows workstation: no macOS SDK, no vcpkg bootstrap, no Qt build. The first
+#   CI run must be treated as a probe: version overrides, port compatibility with
+#   Qt 6.4, Xcode 16 / macOS 15 SDK behaviour and build duration all need a real
+#   runner. Every gate below fails loudly instead of producing a fake 10.15 dmg.
+#
+# Usage (CI):
+#   bash scripts/build_intel1015_deps.sh "$RUNNER_TEMP/vsdj-vcpkg-1015" \
+#                                       "$GITHUB_WORKSPACE/triplets"
+#
+# Env overrides: VCPKG_REF (default 2.7-rel), QT64_VERSION (default 6.4.3)
+
+set -euo pipefail
+
+VCPKG_ROOT="${1:-}"
+TRIPLETS_SRC="${2:-}"
+VCPKG_REF="${VCPKG_REF:-2.7-rel}"
+QT64_VERSION="${QT64_VERSION:-6.4.3}"
+TRIPLET="x64-osx-min1015-release"
+
+if [ -z "$VCPKG_ROOT" ] || [ -z "$TRIPLETS_SRC" ]; then
+  echo "usage: build_intel1015_deps.sh <vcpkg-root> <triplets-dir>" >&2
+  exit 1
+fi
+if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "x86_64" ]; then
+  echo "ERROR: this script must run on an Intel macOS runner" >&2
+  exit 1
+fi
+
+echo "== [1/7] clone mixxxdj/vcpkg @ ${VCPKG_REF} (full history for version DB) =="
+rm -rf "$VCPKG_ROOT"
+git clone https://github.com/mixxxdj/vcpkg.git "$VCPKG_ROOT"
+git -C "$VCPKG_ROOT" checkout "$VCPKG_REF"
+BASELINE="$(git -C "$VCPKG_ROOT" rev-parse HEAD)"
+echo "    baseline = ${BASELINE}"
+
+echo "== [2/7] bootstrap vcpkg =="
+"$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+# CMakeLists.txt:322-350 requires this exact layout for MIXXX_VCPKG_ROOT:
+#   scripts/buildsystems/vcpkg.cmake, ports/, overlay/ports, overlay/osx,
+#   overlay/triplets. A bare vcpkg clone is rejected otherwise.
+echo "== [3/7] create Mixxx-compatible overlay layout =="
+mkdir -p "$VCPKG_ROOT/overlay/ports" "$VCPKG_ROOT/overlay/osx" "$VCPKG_ROOT/overlay/triplets"
+
+echo "== [4/7] install ${TRIPLET} triplet =="
+BASE_TRIPLET="$(find "$VCPKG_ROOT" -name 'x64-osx-min1100-release.cmake' -print -quit || true)"
+if [ -n "$BASE_TRIPLET" ]; then
+  echo "    deriving from official $(basename "$BASE_TRIPLET") (only the target changes)"
+  # -E is portable across BSD sed (macOS runner) and GNU sed.
+  sed -E 's/(VCPKG_OSX_DEPLOYMENT_TARGET[[:space:]]+)11\.0/\110.15/' \
+      "$BASE_TRIPLET" > "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake"
+else
+  echo "    official triplet not found, using repo template"
+  cp "$TRIPLETS_SRC/${TRIPLET}.cmake" "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake"
+fi
+grep -q 'VCPKG_OSX_DEPLOYMENT_TARGET 10.15' "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake" || {
+  echo "ERROR: triplet does not declare target 10.15" >&2; exit 1; }
+
+echo "== [5/7] pin Qt to ${QT64_VERSION} in the 2.7-rel manifest =="
+if [ ! -f "$VCPKG_ROOT/vcpkg.json" ]; then
+  echo "ERROR: 2.7-rel vcpkg baseline has no vcpkg.json; dependency list unknown" >&2
+  exit 1
+fi
+python3 - "$VCPKG_ROOT/vcpkg.json" "$VCPKG_ROOT/versions" "$QT64_VERSION" "$BASELINE" <<'PY'
+import json, os, sys
+manifest, versions_dir, ver, baseline = sys.argv[1:5]
+doc = json.load(open(manifest, encoding="utf-8"))
+# vcpkg rejects manifests that use "overrides" without a "builtin-baseline".
+# The 2.7-rel fork HEAD is present in the full clone and is the exact registry
+# commit this dependency set was pinned to, so use it as the baseline.
+doc["builtin-baseline"] = baseline
+# Qt modules that ship in lockstep with qtbase. 2026-12-02 (run #12 root
+# cause fix): qtmultimedia / qt5compat / qtapplicationmanager / qtwayland
+# were previously left at the baseline (Qt 6.11) while qtbase was overridden
+# to 6.4.3 - Qt sibling ports constrain each other with version>=, so the
+# install would abort on a version conflict even after the feature fix below.
+# All must be pinned to the SAME 6.4.3 series. qtkeychain-qt6 has its own
+# release line and is handled separately (not pinned).
+qt_ports = ["qtbase", "qtdeclarative", "qtsvg", "qtshadertools",
+            "qttranslations", "qttools", "qtimageformats", "qtserialport",
+            "qtmultimedia", "qt5compat", "qtapplicationmanager", "qtwayland"]
+found, missing = [], []
+for port in qt_ports:
+    db = os.path.join(versions_dir, port[0] + "-", port + ".json")
+    if os.path.isfile(db) and ('"%s"' % ver) in open(db, encoding="utf-8").read():
+        found.append(port)
+    else:
+        missing.append(port)
+if "qtbase" not in found:
+    sys.exit("ERROR: qtbase %s is not in this vcpkg version database" % ver)
+overrides = [o for o in doc.get("overrides", []) if o.get("name") not in found]
+overrides += [{"name": p, "version": ver} for p in found]
+doc["overrides"] = sorted(overrides, key=lambda o: o["name"])
+
+# Run #12 root cause: the 2.7-rel manifest's qt6 feature requests
+# qtbase[shared-mime-info], a feature that only exists in the Qt 6.7+ port.
+# The Qt 6.4.3 port definition has no such feature, so vcpkg aborts:
+#   qtbase@6.4.3 does not have required feature shared-mime-info needed by mixxx
+# Strip manifest features that the 6.4.3 ports do not provide:
+#   * qtbase  [shared-mime-info]  - absent in 6.4.3 (added in Qt 6.7 port)
+#   * qtmultimedia [qml]          - exists in 6.4.3, but the Intel 10.15 build
+#                                   runs with QML=OFF, so skip building it.
+# Every other feature requested by the qt6 feature exists in 6.4.3.
+STRIP = {"qtbase": {"shared-mime-info"}, "qtmultimedia": {"qml"}}
+stripped = []
+for dep in doc.get("features", {}).get("qt6", {}).get("dependencies", []):
+    if isinstance(dep, dict) and dep.get("name") in STRIP:
+        keep = [f for f in dep.get("features", []) if f not in STRIP[dep["name"]]]
+        if keep:
+            dep["features"] = keep
+        elif "features" in dep:
+            dep.pop("features")
+        else:
+            continue
+        stripped.append(dep["name"])
+if "qtbase" not in stripped:
+    sys.exit("ERROR: qtbase[shared-mime-info] strip did not happen; manifest drift?")
+json.dump(doc, open(manifest, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+print("    pinned:", ", ".join(found))
+print("    skipped (no %s in version DB):" % ver, ", ".join(missing) or "none")
+print("    stripped features from:", ", ".join(stripped))
+PY
+cat "$VCPKG_ROOT/vcpkg.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print('    manifest deps =',len(d.get('dependencies',[])),'overrides =',len(d.get('overrides',[])))"
+
+echo "== [5b/7] backport Threads global-promotion fix into the qtbase 6.4.3 port =="
+# Run #16 root cause: qtbase 6.4.3 configure dies in src/network/configure.cmake
+# with "Attempt to promote imported target \"Threads::Threads\" to global scope
+# (by setting IMPORTED_GLOBAL) which is not built in this directory". Static
+# OpenSSL pulls in a Threads dependency; the Threads::Threads target is defined
+# in the root directory scope but not promoted to global there, and newer CMake
+# refuses to promote it from the src/network subdirectory. Upstream fix:
+# qt/qtbase commit 85c46285 (backported to 6.5/6.6/6.7, never to 6.4.3).
+# Backport = look up Threads in the ROOT configure.cmake so the target is
+# promoted to global in the directory where it is defined.
+python3 - "$VCPKG_ROOT/ports/qtbase" <<'PY'
+import pathlib, sys
+port = pathlib.Path(sys.argv[1])
+pf = port / "portfile.cmake"
+text = pf.read_text(encoding="utf-8")
+if "threads_promotion.patch" in text:
+    print("    portfile already patched")
+else:
+    anchor = "        GLIB2-static.patch # alternative is to force pkg-config\n        )"
+    if anchor not in text:
+        sys.exit("ERROR: qtbase portfile.cmake anchor not found; fork drift?")
+    replacement = ("        GLIB2-static.patch # alternative is to force pkg-config\n"
+                   "        threads_promotion.patch # backport upstream 85c46285 (run #16)\n"
+                   "        )")
+    pf.write_text(text.replace(anchor, replacement, 1), encoding="utf-8")
+    print("    portfile.cmake: threads_promotion.patch registered")
+patch = port / "threads_promotion.patch"
+patch.write_text(
+"""--- a/configure.cmake
++++ b/configure.cmake
+@@ -16,6 +16,13 @@
+ endif()
+ 
+ # special case end
++# Look for Threads in the same scope as OpenSSL, because static OpenSSL builds
++# pull in a Threads dependency. The Threads::Threads target must be promoted to
++# global in the directory where it is defined; promotion from the src/network
++# or src/corelib subdirectories fails on newer CMake. Backport of upstream
++# qt/qtbase commit 85c46285 (QTBUG-126524 family), adapted to 6.4.3.
++qt_find_package(Threads PROVIDED_TARGETS Threads::Threads)
+ qt_find_package(WrapZSTD 1.3 PROVIDED_TARGETS WrapZSTD::WrapZSTD MODULE_NAME global QMAKE_LIB zstd)
+ qt_find_package(WrapDBus1 1.2 PROVIDED_TARGETS dbus-1 MODULE_NAME global QMAKE_LIB dbus)
+ qt_find_package(Libudev PROVIDED_TARGETS PkgConfig::Libudev MODULE_NAME global QMAKE_LIB libudev)
+""", encoding="utf-8")
+print("    threads_promotion.patch written")
+PY
+
+echo "== [6/7] vcpkg install (manifest mode, ${TRIPLET}, release only) =="
+# This is the long step. GitHub-hosted runners cap a job at 360 minutes; the
+# workflow sets timeout-minutes: 360. A self-hosted Intel runner is preferable.
+cd "$VCPKG_ROOT"
+./vcpkg install \
+  --triplet "$TRIPLET" \
+  --overlay-triplets "$VCPKG_ROOT/overlay/triplets" \
+  --x-buildtrees-root "$VCPKG_ROOT/buildtrees" \
+  --clean-after-build
+
+echo "== [7/7] hard gates: Qt series AND Mach-O deployment target =="
+# The exact ConfigVersion filename/layout differs between Qt 6.4 and 6.10 and
+# between vcpkg versions, so scan all Qt6*ConfigVersion.cmake files instead of
+# assuming one fixed path + one fixed sed pattern.
+QV="$(python3 - "$VCPKG_ROOT/installed/$TRIPLET" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+vals = []
+for p in root.rglob('*ConfigVersion.cmake'):
+    if not p.name.startswith('Qt6'):
+        continue
+    m = re.search(r'PACKAGE_VERSION\s*"([0-9][0-9.]*)"',
+                  p.read_text(encoding='utf-8', errors='replace'))
+    if m:
+        vals.append(m.group(1))
+print(vals[0] if vals else '')
+PY
+)"
+if [ -z "$QV" ]; then
+  echo "ERROR: Qt version not readable from installed Qt6 package configs" >&2
+  find "$VCPKG_ROOT/installed/$TRIPLET" -name 'Qt6*ConfigVersion.cmake' | head -20 >&2
+  exit 1
+fi
+echo "    Qt version = ${QV}"
+case "$QV" in
+  6.4.*) ;;
+  *) echo "ERROR: expected Qt 6.4.x, got '${QV}'. Refusing to build a fake 10.15 package." >&2
+     exit 1 ;;
+esac
+
+QTCORE="$(find "$VCPKG_ROOT/installed/$TRIPLET" -name 'Qt6Core*.dylib' -print -quit || true)"
+if [ -n "$QTCORE" ]; then
+  MINOS="$(otool -l "$QTCORE" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  echo "    Qt6Core minos = ${MINOS}"
+  if [ "$MINOS" != "10.15" ]; then
+    echo "ERROR: Qt6Core is not built for macOS 10.15 (minos=${MINOS})" >&2
+    exit 1
+  fi
+else
+  echo "    WARNING: no .dylib found (static Qt?); skipping Mach-O check" >&2
+fi
+
+if [ ! -f "$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" ]; then
+  echo "ERROR: vcpkg toolchain missing - CMake would reject MIXXX_VCPKG_ROOT" >&2
+  exit 1
+fi
+
+echo "INTEL1015_DEPS_OK root=$VCPKG_ROOT baseline=$BASELINE qt=$QV triplet=$TRIPLET"
