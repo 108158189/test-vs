@@ -1,0 +1,36 @@
+name: relay-artifacts-to-r2
+
+# One-shot relay for VSDJ Pro M9 macOS CI (run #12 arm64 package).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download encrypted artifacts from build run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 46876438708
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl
+
+      - name: Inspect downloaded files
+        run: find dl -maxdepth 3 -type f -print -exec ls -l {} \;
+
+      - name: Push encrypted package to private R2
+        env:
+          PUT_ARM: 'https://8943133e9a60021453d8b85ccaac091d.r2.cloudflarestorage.com/vsdj-ci-drop/ci-out/20261202-arm64-dmgs.tar.enc?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=5804093376c16567cd8f5b2484ae5bd3%2F20261202%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261202T125331Z&X-Amz-Expires=7200&X-Amz-SignedHeaders=host&X-Amz-Signature=bf6bee4f9151b8c364f3f8969929062c4fcf4609069d2931075f1916a8e30c31'
+        run: |
+          set -euo pipefail
+          test -f dl/macos-arm64-unsigned-macos11/dmgs.tar.enc
+          curl -sS -f -X PUT --data-binary @dl/macos-arm64-unsigned-macos11/dmgs.tar.enc \
+            "$PUT_ARM" -w "arm PUT http=%{http_code}\n"
+
+      - name: Fingerprint
+        run: sha256sum dl/*/dmgs.tar.enc
