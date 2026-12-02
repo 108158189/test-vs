@@ -158,14 +158,23 @@ text = pf.read_text(encoding="utf-8")
 if "threads_promotion.patch" in text:
     print("    portfile already patched")
 else:
-    anchor = "        GLIB2-static.patch # alternative is to force pkg-config\n        )"
-    if anchor not in text:
-        sys.exit("ERROR: qtbase portfile.cmake anchor not found; fork drift?")
-    replacement = ("        GLIB2-static.patch # alternative is to force pkg-config\n"
-                   "        threads_promotion.patch # backport upstream 85c46285 (run #16)\n"
-                   "        )")
-    pf.write_text(text.replace(anchor, replacement, 1), encoding="utf-8")
-    print("    portfile.cmake: threads_promotion.patch registered")
+    # Run #17 root cause: the previous two-line anchor assumed
+    # GLIB2-static.patch was the LAST entry of the patch list, but the real
+    # mixxxdj/vcpkg@2.7-rel portfile continues with clang-cl_source_location.patch
+    # and more. Anchor on the GLIB2 line itself and insert the next line with
+    # the same indentation, wherever it sits in the list.
+    lines = text.split("\n")
+    glib_idx = next((i for i, l in enumerate(lines)
+                     if l.strip().startswith("GLIB2-static.patch")), None)
+    if glib_idx is None:
+        patches = [l for l in lines if ".patch" in l]
+        sys.exit("ERROR: GLIB2-static.patch line not found; patch list =\n  "
+                 + "\n  ".join(patches[:20]))
+    indent = lines[glib_idx][:len(lines[glib_idx]) - len(lines[glib_idx].lstrip())]
+    lines.insert(glib_idx + 1,
+                 indent + "threads_promotion.patch # backport upstream 85c46285 (run #16)")
+    pf.write_text("\n".join(lines), encoding="utf-8")
+    print("    portfile.cmake: threads_promotion.patch registered after GLIB2-static.patch")
 patch = port / "threads_promotion.patch"
 patch.write_text(
 """--- a/configure.cmake
