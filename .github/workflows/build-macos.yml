@@ -109,6 +109,9 @@ jobs:
         timeout-minutes: 300
         run: |
           set -euo pipefail
+          # run #14 root cause: the ffmpeg port needs nasm (x86 assembler),
+          # which hosted macOS runners do not ship. brew has a bottle.
+          command -v nasm >/dev/null 2>&1 || brew install nasm
           ROOT="$RUNNER_TEMP/vsdj-vcpkg-1015"
           echo "VSDJ_INTEL1015_VCPKG_ROOT=$ROOT" >> "$GITHUB_ENV"
           bash "$GITHUB_WORKSPACE/scripts/build_intel1015_deps.sh" \
