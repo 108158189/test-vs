@@ -233,9 +233,15 @@ echo "== [6/7] vcpkg install (manifest mode, ${TRIPLET}, release only) =="
 # This is the long step. GitHub-hosted runners cap a job at 360 minutes; the
 # workflow sets timeout-minutes: 360. A self-hosted Intel runner is preferable.
 # --overlay-ports is REQUIRED for the qtbase overlay above (no auto-pickup).
+# --host-triplet is REQUIRED because some Qt ports (qttools/qtdeclarative
+# codegen tools) build qtbase for the DEFAULT host triplet x64-osx, which sets
+# no VCPKG_OSX_DEPLOYMENT_TARGET -> SDK default (macOS 15) -> hard error
+# "CGDisplayCreateImageForRect is unavailable: obsoleted in macOS 15.0"
+# (run #19). With the min1015 host triplet the call is merely deprecated.
 cd "$VCPKG_ROOT"
 ./vcpkg install \
   --triplet "$TRIPLET" \
+  --host-triplet "$TRIPLET" \
   --overlay-triplets "$VCPKG_ROOT/overlay/triplets" \
   --overlay-ports "$VCPKG_ROOT/overlay/ports" \
   --x-buildtrees-root "$VCPKG_ROOT/buildtrees" \
