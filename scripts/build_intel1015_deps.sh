@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# M9-MAC-INTEL1015-01 - rebuild the VSDJ Pro 2.7 Intel dependency tree for macOS 10.15.
+#
+# WHAT THIS DOES
+#   Clone the Mixxx 2.7-rel vcpkg baseline (same dependency set as the current
+#   CI's ee6dc7fe prebuilt package), then rebuild it FROM SOURCE on the Intel
+#   macOS runner with:
+#     * Qt pinned to 6.4.x  (last Qt 6 series allowed to target 10.15)
+#     * a custom x64-osx-min1015-release triplet (VCPKG_OSX_DEPLOYMENT_TARGET=10.15)
+#   All non-Qt ports stay on the 2.7-rel baseline. Product version stays 2.7.0.
+#
+# WHAT THIS DOES NOT DO
+#   * No Mixxx 2.5-rel min1015 prebuilt bundle is downloaded or used.
+#   * No arm64 change: arm64 still uses the official min1100 prebuilt package.
+#   * No source editing, no signing, no notarization, no upload, no release.
+#
+# HONESTY NOTE
+#   This is a configuration-level implementation. It CANNOT be validated on the
+#   Windows workstation: no macOS SDK, no vcpkg bootstrap, no Qt build. The first
+#   CI run must be treated as a probe: version overrides, port compatibility with
+#   Qt 6.4, Xcode 16 / macOS 15 SDK behaviour and build duration all need a real
+#   runner. Every gate below fails loudly instead of producing a fake 10.15 dmg.
+#
+# Usage (CI):
+#   bash scripts/build_intel1015_deps.sh "$RUNNER_TEMP/vsdj-vcpkg-1015" \
+#                                       "$GITHUB_WORKSPACE/triplets"
+#
+# Env overrides: VCPKG_REF (default 2.7-rel), QT64_VERSION (default 6.4.3)
+
+set -euo pipefail
+
+VCPKG_ROOT="${1:-}"
+TRIPLETS_SRC="${2:-}"
+VCPKG_REF="${VCPKG_REF:-2.7-rel}"
+QT64_VERSION="${QT64_VERSION:-6.4.3}"
+TRIPLET="x64-osx-min1015-release"
+
+if [ -z "$VCPKG_ROOT" ] || [ -z "$TRIPLETS_SRC" ]; then
+  echo "usage: build_intel1015_deps.sh <vcpkg-root> <triplets-dir>" >&2
+  exit 1
+fi
+if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "x86_64" ]; then
+  echo "ERROR: this script must run on an Intel macOS runner" >&2
+  exit 1
+fi
+
+echo "== [1/7] clone mixxxdj/vcpkg @ ${VCPKG_REF} (full history for version DB) =="
+rm -rf "$VCPKG_ROOT"
+git clone https://github.com/mixxxdj/vcpkg.git "$VCPKG_ROOT"
+git -C "$VCPKG_ROOT" checkout "$VCPKG_REF"
+BASELINE="$(git -C "$VCPKG_ROOT" rev-parse HEAD)"
+echo "    baseline = ${BASELINE}"
+
+echo "== [2/7] bootstrap vcpkg =="
+"$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+# CMakeLists.txt:322-350 requires this exact layout for MIXXX_VCPKG_ROOT:
+#   scripts/buildsystems/vcpkg.cmake, ports/, overlay/ports, overlay/osx,
+#   overlay/triplets. A bare vcpkg clone is rejected otherwise.
+echo "== [3/7] create Mixxx-compatible overlay layout =="
+mkdir -p "$VCPKG_ROOT/overlay/ports" "$VCPKG_ROOT/overlay/osx" "$VCPKG_ROOT/overlay/triplets"
+
+echo "== [4/7] install ${TRIPLET} triplet =="
+BASE_TRIPLET="$(find "$VCPKG_ROOT" -name 'x64-osx-min1100-release.cmake' -print -quit || true)"
+if [ -n "$BASE_TRIPLET" ]; then
+  echo "    deriving from official $(basename "$BASE_TRIPLET") (only the target changes)"
+  # -E is portable across BSD sed (macOS runner) and GNU sed.
+  sed -E 's/(VCPKG_OSX_DEPLOYMENT_TARGET[[:space:]]+)11\.0/\110.15/' \
+      "$BASE_TRIPLET" > "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake"
+else
+  echo "    official triplet not found, using repo template"
+  cp "$TRIPLETS_SRC/${TRIPLET}.cmake" "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake"
+fi
+grep -q 'VCPKG_OSX_DEPLOYMENT_TARGET 10.15' "$VCPKG_ROOT/overlay/triplets/${TRIPLET}.cmake" || {
+  echo "ERROR: triplet does not declare target 10.15" >&2; exit 1; }
+
+echo "== [5/7] pin Qt to ${QT64_VERSION} in the 2.7-rel manifest =="
+if [ ! -f "$VCPKG_ROOT/vcpkg.json" ]; then
+  echo "ERROR: 2.7-rel vcpkg baseline has no vcpkg.json; dependency list unknown" >&2
+  exit 1
+fi
+python3 - "$VCPKG_ROOT/vcpkg.json" "$VCPKG_ROOT/versions" "$QT64_VERSION" <<'PY'
+import json, os, sys
+manifest, versions_dir, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+doc = json.load(open(manifest, encoding="utf-8"))
+# Qt modules that ship in lockstep with qtbase. qtkeychain-qt6 and qt5compat
+# have their own release lines and are handled separately below.
+qt_ports = ["qtbase", "qtdeclarative", "qtsvg", "qtshadertools",
+            "qttranslations", "qttools", "qtimageformats", "qtserialport"]
+found, missing = [], []
+for port in qt_ports:
+    db = os.path.join(versions_dir, port[0] + "-", port + ".json")
+    if os.path.isfile(db) and ('"%s"' % ver) in open(db, encoding="utf-8").read():
+        found.append(port)
+    else:
+        missing.append(port)
+if "qtbase" not in found:
+    sys.exit("ERROR: qtbase %s is not in this vcpkg version database" % ver)
+overrides = [o for o in doc.get("overrides", []) if o.get("name") not in found]
+overrides += [{"name": p, "version": ver} for p in found]
+doc["overrides"] = sorted(overrides, key=lambda o: o["name"])
+json.dump(doc, open(manifest, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+print("    pinned:", ", ".join(found))
+print("    skipped (no %s in version DB):" % ver, ", ".join(missing) or "none")
+PY
+cat "$VCPKG_ROOT/vcpkg.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print('    manifest deps =',len(d.get('dependencies',[])),'overrides =',len(d.get('overrides',[])))"
+
+echo "== [6/7] vcpkg install (manifest mode, ${TRIPLET}, release only) =="
+# This is the long step. GitHub-hosted runners cap a job at 360 minutes; the
+# workflow sets timeout-minutes: 360. A self-hosted Intel runner is preferable.
+cd "$VCPKG_ROOT"
+./vcpkg install \
+  --triplet "$TRIPLET" \
+  --overlay-triplets "$VCPKG_ROOT/overlay/triplets" \
+  --x-buildtrees-root "$VCPKG_ROOT/buildtrees" \
+  --clean-after-build
+
+echo "== [7/7] hard gates: Qt series AND Mach-O deployment target =="
+QTCFG="$(find "$VCPKG_ROOT/installed/$TRIPLET" -name 'Qt6ConfigVersion.cmake' -print -quit || true)"
+if [ -z "$QTCFG" ]; then
+  echo "ERROR: Qt6ConfigVersion.cmake not found - Qt was not installed" >&2
+  exit 1
+fi
+QV="$(sed -n 's/.*set(PACKAGE_VERSION "\([0-9.]*\)").*/\1/p' "$QTCFG" | head -1)"
+echo "    Qt version = ${QV}"
+case "$QV" in
+  6.4.*) ;;
+  *) echo "ERROR: expected Qt 6.4.x, got '${QV}'. Refusing to build a fake 10.15 package." >&2
+     exit 1 ;;
+esac
+
+QTCORE="$(find "$VCPKG_ROOT/installed/$TRIPLET" -name 'Qt6Core*.dylib' -print -quit || true)"
+if [ -n "$QTCORE" ]; then
+  MINOS="$(otool -l "$QTCORE" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  echo "    Qt6Core minos = ${MINOS}"
+  if [ "$MINOS" != "10.15" ]; then
+    echo "ERROR: Qt6Core is not built for macOS 10.15 (minos=${MINOS})" >&2
+    exit 1
+  fi
+else
+  echo "    WARNING: no .dylib found (static Qt?); skipping Mach-O check" >&2
+fi
+
+if [ ! -f "$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" ]; then
+  echo "ERROR: vcpkg toolchain missing - CMake would reject MIXXX_VCPKG_ROOT" >&2
+  exit 1
+fi
+
+echo "INTEL1015_DEPS_OK root=$VCPKG_ROOT baseline=$BASELINE qt=$QV triplet=$TRIPLET"
