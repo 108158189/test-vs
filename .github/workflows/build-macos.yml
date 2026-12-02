@@ -1,16 +1,29 @@
 name: build-macos-dmg
 
-# M9-MAC-INTEL-B-MIN1100 (2026-12-02, user decision "B"): Intel 10.15 was
-# ABANDONED. Both macOS packages now share the same official Mixxx 2.7-rel
-# min1100 prebuilt dependency packages (Qt 6.10.x) and deployment target 11.0.
-#   x86_64 (Intel): x64-osx-min1100-release prebuilt deps, Qt 6.10.x, 11.0.
-#                   No runner-side dependency rebuild, no Qt 6.4 pin.
-#   arm64          : arm64-osx-min1100-release prebuilt deps, Qt 6.10.x, 11.0.
-# Product version stays 2.7.0. scripts/build_intel1015_deps.sh is DEAD CODE
-# (kept for history, referenced by nothing).
+# M9-MAC-INTEL1015-01: the two macOS packages now have DIFFERENT minimum OS.
+#   x86_64 (Intel): Qt 6.4.x / deployment target 10.15; dependencies are
+#                   REBUILT from the 2.7-rel vcpkg baseline on the runner.
+#   arm64          : UNCHANGED - official min1100 prebuilt deps, Qt 6.10.x, 11.0.
+# Product version stays 2.7.0. 2.5-rel prebuilt bundle is OPT-IN only (default OFF).
+# Run probe.yml first, then adjust toolchain versions as needed.
+# 2026-12-02 fix (run #12 root cause): the 2.7-rel manifest's qt6 feature
+# requests qtbase[shared-mime-info], which the Qt 6.4.3 port does not provide.
+# build_intel1015_deps.sh now pins ALL qt sibling ports (incl. qtmultimedia,
+# qt5compat, qtapplicationmanager, qtwayland) to 6.4.3 and strips the
+# incompatible manifest features before install. User decision: KEEP 10.15.
 
 on:
   workflow_dispatch:
+    inputs:
+      prebuilt_25_fallback:
+        description: >-
+          OPT-IN EXPERIMENTAL: skip the 2.7-rel dependency rebuild and use a
+          Mixxx 2.5-rel x64-osx-min1015 prebuilt dependency zip instead.
+          Requires repo variables VSDJ_DEPS25_URL and VSDJ_DEPS25_SHA256.
+          Default OFF. All Qt / triplet / Mach-O gates still apply.
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -24,12 +37,12 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            triplet: x64-osx-min1100-release
-            deployment_target: '11.0'
-            qt_series: '6.10'
-            qml: ON
-            tag: macos11
-            buildenv: macos_buildenv.sh
+            triplet: x64-osx-min1015-release
+            deployment_target: '10.15'
+            qt_series: '6.4'
+            qml: OFF
+            tag: macos1015
+            buildenv: macos_1015_release_buildenv.sh
           - arch: arm64
             triplet: arm64-osx-min1100-release
             deployment_target: '11.0'
@@ -71,16 +84,42 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/mac_branding_patch.py" --root "$SRC"
           python3 "$GITHUB_WORKSPACE/scripts/mac_branding_patch.py" --root "$SRC" --verify
           wc -c "$SRC/src/vsdj/machinecode.cpp" "$SRC/src/vsdj/rsaverify.cpp"
+          python3 "$GITHUB_WORKSPACE/scripts/mac_intel1015_patch.py" --root "$SRC"
+          python3 "$GITHUB_WORKSPACE/scripts/mac_intel1015_patch.py" --root "$SRC" --verify
 
-      # Both arches now use the official Mixxx 2.7-rel min1100 prebuilt deps.
-      # macos_buildenv.sh selects x64-osx-min1100-release on an x86_64 host
-      # when BUILDENV_RELEASE=TRUE; the arm64 wrapper sets the same flag itself.
+      - name: Use 2.5-rel min1015 prebuilt deps (OPT-IN fallback)
+        if: matrix.arch == 'x86_64' && github.event.inputs.prebuilt_25_fallback == 'true'
+        timeout-minutes: 90
+        env:
+          DEPS25_URL: ${{ vars.VSDJ_DEPS25_URL }}
+          DEPS25_SHA256: ${{ vars.VSDJ_DEPS25_SHA256 }}
+        run: |
+          set -euo pipefail
+          : "${DEPS25_URL:?VSDJ_DEPS25_URL repo variable is missing}"
+          : "${DEPS25_SHA256:?VSDJ_DEPS25_SHA256 repo variable is missing}"
+          ROOT="$RUNNER_TEMP/vsdj-vcpkg-1015"
+          echo "VSDJ_INTEL1015_VCPKG_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "WARNING: 2.5-rel dependency set is NOT ABI-verified against 2.7 sources."
+          echo "WARNING: Qt 6.4 / triplet / Mach-O gates below will fail loudly if incompatible."
+          bash "$GITHUB_WORKSPACE/scripts/use_prebuilt_25_deps.sh" \
+            "$DEPS25_URL" "$DEPS25_SHA256" "$ROOT"
+
+      - name: Rebuild Intel 10.15 dependency tree (Qt 6.4)
+        if: matrix.arch == 'x86_64' && github.event.inputs.prebuilt_25_fallback != 'true'
+        timeout-minutes: 300
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/vsdj-vcpkg-1015"
+          echo "VSDJ_INTEL1015_VCPKG_ROOT=$ROOT" >> "$GITHUB_ENV"
+          bash "$GITHUB_WORKSPACE/scripts/build_intel1015_deps.sh" \
+            "$ROOT" "$GITHUB_WORKSPACE/triplets"
+
       - name: Set up build environment
         run: |
           set -euo pipefail
           cd "$SRC"
           chmod +x tools/*.sh
-          BUILDENV_RELEASE=TRUE bash "tools/${{ matrix.buildenv }}" setup
+          bash "tools/${{ matrix.buildenv }}" setup
 
       - name: Configure
         run: |
@@ -88,6 +127,13 @@ jobs:
           cd "$SRC"
           mkdir -p build
           cd build
+          # bash 3.2 on macOS runners + 'set -u' rejects an empty array
+          # expansion, so use a plain (possibly empty) variable instead.
+          INTEL_ROOT_ARG=""
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            : "${VSDJ_INTEL1015_VCPKG_ROOT:?rebuilt vcpkg root missing}"
+            INTEL_ROOT_ARG="-DMIXXX_VCPKG_ROOT=${VSDJ_INTEL1015_VCPKG_ROOT}"
+          fi
           cmake \
             -DBULK=ON -DCOREAUDIO=ON -DHSS1394=ON -DMACOS_BUNDLE=ON \
             -DMODPLUG=ON -DQT6=ON -DQML=${{ matrix.qml }} -DWAVPACK=ON \
@@ -98,6 +144,7 @@ jobs:
             -DBATTERY=ON -DBROADCAST=ON -DDOWNLOAD_MANUAL=ON -DHID=ON \
             -DKEYFINDER=ON -DLILV=ON -DOPUS=ON -DQTKEYCHAIN=ON \
             -DVINYLCONTROL=ON -DCMAKE_VERBOSE_MAKEFILE=OFF \
+            ${INTEL_ROOT_ARG} \
             -L .. 2>&1 | tee configure.log
 
       - name: Assert deployment target and Qt series
