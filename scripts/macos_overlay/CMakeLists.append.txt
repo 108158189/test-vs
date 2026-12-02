@@ -1,0 +1,5 @@
+
+# VSDJ Pro macOS CI compat: Apple frameworks used by RsaVerify.
+if(APPLE)
+  target_link_libraries(mixxx-lib PRIVATE "-framework Security" "-framework CoreFoundation")
+endif()
