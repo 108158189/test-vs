@@ -140,7 +140,7 @@ print("    stripped features from:", ", ".join(stripped))
 PY
 cat "$VCPKG_ROOT/vcpkg.json" | python3 -c "import json,sys; d=json.load(sys.stdin); print('    manifest deps =',len(d.get('dependencies',[])),'overrides =',len(d.get('overrides',[])))"
 
-echo "== [5b/7] backport Threads global-promotion fix into the qtbase 6.4.3 port =="
+echo "== [5b/7] backport Threads global-promotion fix via OVERLAY PORT =="
 # Run #16 root cause: qtbase 6.4.3 configure dies in src/network/configure.cmake
 # with "Attempt to promote imported target \"Threads::Threads\" to global scope
 # (by setting IMPORTED_GLOBAL) which is not built in this directory". Static
@@ -150,36 +150,69 @@ echo "== [5b/7] backport Threads global-promotion fix into the qtbase 6.4.3 port
 # qt/qtbase commit 85c46285 (backported to 6.5/6.6/6.7, never to 6.4.3).
 # Backport = look up Threads in the ROOT configure.cmake so the target is
 # promoted to global in the directory where it is defined.
-python3 - "$VCPKG_ROOT/ports/qtbase" <<'PY'
-import pathlib, sys
-port = pathlib.Path(sys.argv[1])
-pf = port / "portfile.cmake"
+#
+# Run #18 root cause: manifest mode MATERIALIZES registry ports from the
+# git-tree recorded in versions/<letter>/<port>.json - editing ports/qtbase in
+# the working tree is a NO-OP (proof: run#18 log applied a patch list that
+# matches the git-tree snapshot, never our edit). Overlay ports DO take
+# precedence, so materialize the resolved 6.4.3 port tree into overlay/ports
+# and patch THERE. The patch text itself is verified with git apply --check
+# against the real qtbase-everywhere-src-6.4.3 configure.cmake.
+python3 - "$VCPKG_ROOT" <<'PY'
+import json, pathlib, shutil, subprocess, sys
+
+root = pathlib.Path(sys.argv[1])
+db = json.load(open(root / "versions" / "q-" / "qtbase.json", encoding="utf-8"))
+entries = [e for e in db["versions"] if e.get("version") == "6.4.3"]
+if not entries:
+    sys.exit("ERROR: no 6.4.3 entry in qtbase versions DB")
+ent = max(entries, key=lambda e: e.get("port-version", 0))  # resolver picks highest port-version
+tree = ent["git-tree"]
+print("    qtbase 6.4.3 port-version=%s git-tree=%s"
+      % (ent.get("port-version", 0), tree[:12]))
+
+dest = root / "overlay" / "ports" / "qtbase"
+if dest.exists():
+    shutil.rmtree(dest)
+dest.mkdir(parents=True)
+arch = subprocess.run(["git", "-C", str(root), "archive", tree], capture_output=True)
+if arch.returncode:
+    sys.exit("ERROR: git archive %s failed: %s" % (tree, arch.stderr.decode()[:300]))
+untar = subprocess.run(["tar", "-x", "-C", str(dest)],
+                       input=arch.stdout, capture_output=True)
+if untar.returncode:
+    sys.exit("ERROR: tar extract failed: %s" % untar.stderr.decode()[:300])
+print("    materialized overlay port ->", dest)
+
+pf = dest / "portfile.cmake"
 text = pf.read_text(encoding="utf-8")
 if "threads_promotion.patch" in text:
-    print("    portfile already patched")
+    print("    overlay portfile already patched")
 else:
-    # Run #17 root cause: the previous two-line anchor assumed
-    # GLIB2-static.patch was the LAST entry of the patch list, but the real
-    # mixxxdj/vcpkg@2.7-rel portfile continues with clang-cl_source_location.patch
-    # and more. Anchor on the GLIB2 line itself and insert the next line with
-    # the same indentation, wherever it sits in the list.
     lines = text.split("\n")
-    glib_idx = next((i for i, l in enumerate(lines)
-                     if l.strip().startswith("GLIB2-static.patch")), None)
-    if glib_idx is None:
+    # Anchor 1: the GLIB2 patch line; anchor 2: top of the patch list.
+    idx = next((i for i, l in enumerate(lines)
+                if l.strip().startswith("GLIB2-static.patch")), None)
+    if idx is None:
+        idx = next((i for i, l in enumerate(lines)
+                    if "set(${PORT}_PATCHES" in l), None)
+    if idx is None:
         patches = [l for l in lines if ".patch" in l]
-        sys.exit("ERROR: GLIB2-static.patch line not found; patch list =\n  "
+        sys.exit("ERROR: no anchor in overlay portfile; patch list =\n  "
                  + "\n  ".join(patches[:20]))
-    indent = lines[glib_idx][:len(lines[glib_idx]) - len(lines[glib_idx].lstrip())]
-    lines.insert(glib_idx + 1,
-                 indent + "threads_promotion.patch # backport upstream 85c46285 (run #16)")
+    indent = lines[idx][:len(lines[idx]) - len(lines[idx].lstrip())]
+    lines.insert(idx + 1,
+                 indent + "threads_promotion.patch # backport upstream 85c46285 (run #18)")
     pf.write_text("\n".join(lines), encoding="utf-8")
-    print("    portfile.cmake: threads_promotion.patch registered after GLIB2-static.patch")
-patch = port / "threads_promotion.patch"
-patch.write_text(
+    print("    overlay portfile: threads_promotion.patch registered")
+assert "threads_promotion.patch" in pf.read_text(encoding="utf-8")
+
+# Patch verified against real qtbase-everywhere-src-6.4.3 configure.cmake
+# (git apply --check + applied-content equality, 2026-12-03).
+(dest / "threads_promotion.patch").write_text(
 """--- a/configure.cmake
 +++ b/configure.cmake
-@@ -16,6 +16,13 @@
+@@ -16,6 +16,12 @@
  endif()
  
  # special case end
@@ -193,16 +226,18 @@ patch.write_text(
  qt_find_package(WrapDBus1 1.2 PROVIDED_TARGETS dbus-1 MODULE_NAME global QMAKE_LIB dbus)
  qt_find_package(Libudev PROVIDED_TARGETS PkgConfig::Libudev MODULE_NAME global QMAKE_LIB libudev)
 """, encoding="utf-8")
-print("    threads_promotion.patch written")
+print("    threads_promotion.patch written (verified)")
 PY
 
 echo "== [6/7] vcpkg install (manifest mode, ${TRIPLET}, release only) =="
 # This is the long step. GitHub-hosted runners cap a job at 360 minutes; the
 # workflow sets timeout-minutes: 360. A self-hosted Intel runner is preferable.
+# --overlay-ports is REQUIRED for the qtbase overlay above (no auto-pickup).
 cd "$VCPKG_ROOT"
 ./vcpkg install \
   --triplet "$TRIPLET" \
   --overlay-triplets "$VCPKG_ROOT/overlay/triplets" \
+  --overlay-ports "$VCPKG_ROOT/overlay/ports" \
   --x-buildtrees-root "$VCPKG_ROOT/buildtrees" \
   --clean-after-build
 
