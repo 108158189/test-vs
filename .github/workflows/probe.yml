@@ -1,5 +1,41 @@
 name: relay-artifacts-to-r2
 
+# One-shot relay for VSDJ Mac deps export (vsdj-independent Intel 10.15 tree).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download mac deps tree from export run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 47376064892
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dl
+
+      - name: Inspect downloaded files
+        run: find dl -maxdepth 3 -type f -print -exec ls -l {} \;
+
+      - name: Push mac deps tree to private R2
+        env:
+          PUT_DEPS: 'https://8943133e9a60021453d8b85ccaac091d.r2.cloudflarestorage.com/vsdj-ci-drop/ci-out/20261204-mac-deps-x64.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=5804093376c16567cd8f5b2484ae5bd3%2F20261204%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261204T163644Z&X-Amz-Expires=1800&X-Amz-SignedHeaders=host&X-Amz-Signature=5990774293c5ed40855862c1072ba7c729cc260420dfe585a045e685f5b85f7c'
+        run: |
+          set -euo pipefail
+          test -f dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz
+          curl -sS -f -X PUT --data-binary @dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz \
+            "$PUT_DEPS" -w "deps PUT http=%{http_code}\n"
+
+      - name: Fingerprint
+        run: sha256sum dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz
+name: relay-artifacts-to-r2
+
 # One-shot relay for VSDJ Pro M9 macOS CI (Intel 10.15 package).
 on:
   workflow_dispatch:
