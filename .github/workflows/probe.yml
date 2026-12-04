@@ -1,36 +1,28 @@
-name: relay-artifacts-to-r2
+name: relay-cmake-to-r2
 
-# One-shot relay for VSDJ Mac deps export (vsdj-independent Intel 10.15 tree).
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   relay:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - name: Download mac deps tree from export run
-        uses: actions/download-artifact@v4
-        with:
-          run-id: 47376064892
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: dl
-
-      - name: Inspect downloaded files
-        run: find dl -maxdepth 3 -type f -print -exec ls -l {} \;
-
-      - name: Push mac deps tree to private R2
-        env:
-          PUT_DEPS: 'https://8943133e9a60021453d8b85ccaac091d.r2.cloudflarestorage.com/vsdj-ci-drop/ci-out/20261204-mac-deps-x64.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=5804093376c16567cd8f5b2484ae5bd3%2F20261204%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261204T163644Z&X-Amz-Expires=1800&X-Amz-SignedHeaders=host&X-Amz-Signature=5990774293c5ed40855862c1072ba7c729cc260420dfe585a045e685f5b85f7c'
+      - name: Download cmake macOS universal
         run: |
           set -euo pipefail
-          test -f dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz
-          curl -sS -f -X PUT --data-binary @dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz \
-            "$PUT_DEPS" -w "deps PUT http=%{http_code}\n"
+          curl -sS -f -L --retry 3 -o cmake.tar.gz \
+            https://github.com/Kitware/CMake/releases/download/v3.28.6/cmake-3.28.6-macos-universal.tar.gz
+          ls -l cmake.tar.gz
+          sha256sum cmake.tar.gz
+          gzip -t cmake.tar.gz
 
-      - name: Fingerprint
-        run: sha256sum dl/vsdj-mac-deps-x64-osx-min1015/vsdj-mac-deps.tar.gz
+      - name: Push to private R2
+        env:
+          PUT_URL: 'https://8943133e9a60021453d8b85ccaac091d.r2.cloudflarestorage.com/vsdj-ci-drop/ci-out/cmake-3.28.6-macos-universal.tar.gz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=5804093376c16567cd8f5b2484ae5bd3%2F20261204%2Fauto%2Fs3%2Faws4_request&X-Amz-Date=20261204T172336Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=87ed3db44119f5264e3c49821b6af042fdee0520008b0b9a1599d96fc2232c2a'
+        run: |
+          set -euo pipefail
+          curl -sS -f -X PUT --data-binary @cmake.tar.gz "$PUT_URL" -w "PUT http=%{http_code}\n"
