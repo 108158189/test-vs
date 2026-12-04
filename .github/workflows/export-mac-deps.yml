@@ -1,0 +1,80 @@
+name: export-mac-deps
+
+# One-shot export of the Intel 10.15 dependency tree (Qt 6.4.3 + FFmpeg,
+# triplet x64-osx-min1015-release) for a local Intel Mac build machine.
+#
+# The Actions cache stores vcpkg's DEFAULT binary cache (~/.cache/vcpkg on
+# macOS), not the installed/ tree. So the export job restores the binary
+# cache, re-runs build_intel1015_deps.sh (binary-cache hits: unpack only,
+# no compilation), then packs the resulting installed/ tree as an artifact.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  export:
+    runs-on: macos-11
+    timeout-minutes: 120
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@v4
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/vcpkg
+          key: vcpkg-intel1015-qt64-macOS-x86_64-export
+          restore-keys: |
+            vcpkg-intel1015-qt64-macOS-x86_64-
+
+      - name: Inspect restored cache
+        run: |
+          du -sh ~/.cache/vcpkg 2>/dev/null || echo "no cache dir"
+          find ~/.cache/vcpkg -maxdepth 2 -type f | head -5
+
+      - name: Rebuild installed tree (binary-cache warm)
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          # nasm / autotools are only needed when a package MISSES the binary
+          # cache; with a warm cache vcpkg only unpacks. Install them anyway
+          # (cheap, idempotent) so a partial miss degrades to compile instead
+          # of failing at the tool check.
+          brew install nasm autoconf autoconf-archive automake libtool pkg-config
+          ROOT="$RUNNER_TEMP/vsdj-vcpkg-1015"
+          echo "VSDJ_ROOT=$ROOT" >> "$GITHUB_ENV"
+          bash "$GITHUB_WORKSPACE/scripts/build_intel1015_deps.sh" \
+            "$ROOT" "$GITHUB_WORKSPACE/triplets"
+
+      - name: Verify installed tree layout
+        run: |
+          set -euo pipefail
+          ROOT="$VSDJ_ROOT"
+          T="$ROOT/installed/x64-osx-min1015-release"
+          test -d "$T" || { ls "$ROOT/installed"; exit 1; }
+          test -d "$T/lib" || exit 1
+          for f in lib/libavcodec.dylib share/Qt6/Qt6Config.cmake; do
+            found=$(find "$T" -path "*/$f" | head -1)
+            [ -n "$found" ] || { echo "MISSING: $f"; exit 1; }
+            echo "ok: $found"
+          done
+          du -sh "$ROOT/installed"
+
+      - name: Tar dependency tree
+        run: |
+          set -euo pipefail
+          cd "$VSDJ_ROOT"
+          tar czf "$RUNNER_TEMP/vsdj-mac-deps.tar.gz" installed
+          ls -lh "$RUNNER_TEMP/vsdj-mac-deps.tar.gz"
+          shasum -a 256 "$RUNNER_TEMP/vsdj-mac-deps.tar.gz"
+
+      - name: Upload dependency tree artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vsdj-mac-deps-x64-osx-min1015
+          path: ${{ runner.temp }}/vsdj-mac-deps.tar.gz
+          retention-days: 7
+          if-no-files-found: error
